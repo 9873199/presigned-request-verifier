@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "D:\\hc\\userFeedback\\cache\\security-scheduled30-20261130-r1\\preparation\\11588\\venv\\Scripts\\python.exe",
+    "-B",
+    "-m",
+    "pytest",
+    "-q",
+    "D:\\hc\\userFeedback\\cache\\complete-selected21-20261201-r1\\evaluation\\11588\\independent\\test_contract.py",
+    "-o",
+    "addopts=",
+    "--disable-socket",
+    "-o",
+    "cache_dir=D:\\hc\\userFeedback\\cache\\complete-selected21-20261201-r1\\evaluation\\11588\\independent\\cache",
+    "--basetemp=D:\\hc\\userFeedback\\cache\\complete-selected21-20261201-r1\\evaluation\\11588\\independent\\contract-tmp",
+    "--junitxml=D:\\hc\\userFeedback\\cache\\complete-selected21-20261201-r1\\evaluation\\11588\\independent\\contract.xml"
+  ],
+  "cwd": "D:\\hc\\userFeedback\\cache\\complete-selected21-20261201-r1\\evaluation\\11588\\independent",
+  "exit_code": 1
+}

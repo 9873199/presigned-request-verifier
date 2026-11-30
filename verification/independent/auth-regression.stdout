@@ -1,0 +1,12 @@
+........................................................................ [ 50%]
+......................................................................   [100%]
+============================== warnings summary ===============================
+..\..\..\..\security-scheduled30-20261130-r1\preparation\11588\venv\Lib\site-packages\_pytest\python.py:144
+  D:\hc\userFeedback\cache\security-scheduled30-20261130-r1\preparation\11588\venv\Lib\site-packages\_pytest\python.py:144: PytestRemovedIn10Warning: Passing a non-Collection iterable to parametrize is deprecated.
+  Test: tests/unit/auth/test_sigv4.py::test_signature_version_4, argvalues type: generator
+  Please convert to a list or tuple.
+  See https://docs.pytest.org/en/stable/deprecations.html#parametrize-iterators
+    metafunc.parametrize(*marker.args, **marker.kwargs, _param_mark=marker)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+142 passed, 1 warning in 0.63s

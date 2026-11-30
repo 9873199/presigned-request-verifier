@@ -1,0 +1,14 @@
+{
+  "uid": 11588,
+  "score": 3,
+  "selected_regression": 77,
+  "auth_regression": 142,
+  "independent": {
+    "passed": 18,
+    "failed": 7
+  },
+  "one_root_cause": "urllib.parse.urlsplit strips CR/LF/TAB and leading C0 before _parse_request_url checks the parsed path. Original malformed paths and authentication control names can therefore validate as the unchanged signed URL.",
+  "process_gap": "New tests mutate percent escapes and normal path text, but do not include raw CR/LF/TAB before parsing.",
+  "not_claimed": "No requests were sent to AWS. Public AWS documentation example keys are test fixtures.",
+  "source_unchanged": true
+}
