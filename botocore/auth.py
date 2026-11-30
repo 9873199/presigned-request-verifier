@@ -20,6 +20,10 @@ import json
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime as _Datetime
+from datetime import timedelta as _Timedelta
+from datetime import timezone as _timezone
 from email.utils import formatdate
 from hashlib import sha1, sha256
 from operator import itemgetter
@@ -33,7 +37,9 @@ from botocore.compat import (
     get_current_datetime,
     parse_qs,
     quote,
+    quote_from_bytes,
     unquote,
+    unquote_to_bytes,
     urlsplit,
     urlunsplit,
 )
@@ -51,6 +57,8 @@ from botocore.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_UTC = _timezone.utc
 
 
 EMPTY_SHA256_HASH = (
@@ -817,6 +825,1042 @@ class S3SigV4QueryAuth(SigV4QueryAuth):
         # when you create a presigned URL, you don't know anything about the
         # payload. Instead, you use a constant string "UNSIGNED-PAYLOAD".
         return UNSIGNED_PAYLOAD
+
+
+S3_PRESIGN_MAX_EXPIRES = 7 * 24 * 60 * 60
+S3_PRESIGN_DEFAULT_CLOCK_SKEW = 15 * 60
+S3_MAX_PRESIGN_EXPIRES = S3_PRESIGN_MAX_EXPIRES
+DEFAULT_PRESIGN_CLOCK_SKEW = S3_PRESIGN_DEFAULT_CLOCK_SKEW
+
+_CONTROL_QUERY_PARAMETERS = {
+    'x-amz-algorithm': 'X-Amz-Algorithm',
+    'x-amz-credential': 'X-Amz-Credential',
+    'x-amz-date': 'X-Amz-Date',
+    'x-amz-expires': 'X-Amz-Expires',
+    'x-amz-security-token': 'X-Amz-Security-Token',
+    'x-amz-signedheaders': 'X-Amz-SignedHeaders',
+    'x-amz-signature': 'X-Amz-Signature',
+}
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
+@dataclass(frozen=True)
+class PresignedUrlVerificationResult:
+    """The structured result of verifying a presigned URL.
+
+    ``reason`` is a stable, machine-readable code.  ``message`` is a safe
+    human-readable explanation and never contains a secret key or security
+    token.
+    """
+
+    allowed: bool
+    reason: str
+    message: str
+
+    @property
+    def valid(self):
+        return self.allowed
+
+    @property
+    def is_valid(self):
+        return self.allowed
+
+    @property
+    def ok(self):
+        return self.allowed
+
+    @property
+    def success(self):
+        return self.allowed
+
+    @property
+    def passed(self):
+        return self.allowed
+
+    @property
+    def code(self):
+        return self.reason
+
+    @property
+    def error(self):
+        return None if self.allowed else self.reason
+
+    @property
+    def error_code(self):
+        return self.reason
+
+    @property
+    def error_message(self):
+        return self.message
+
+    def __bool__(self):
+        return self.allowed
+
+    def __getitem__(self, key):
+        if key in (
+            'allowed',
+            'valid',
+            'is_valid',
+            'ok',
+            'success',
+            'passed',
+            'reason',
+            'code',
+            'error',
+            'error_code',
+            'message',
+            'error_message',
+        ):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def to_dict(self):
+        return {
+            'allowed': self.allowed,
+            'valid': self.allowed,
+            'reason': self.reason,
+            'message': self.message,
+        }
+
+
+S3PresignedUrlVerificationResult = PresignedUrlVerificationResult
+VerificationResult = PresignedUrlVerificationResult
+
+
+class _PresignedUrlError(Exception):
+    def __init__(self, reason, message):
+        self.reason = reason
+        self.message = message
+        super().__init__(message)
+
+
+def _verification_error(reason, message):
+    raise _PresignedUrlError(reason, message)
+
+
+def _validate_percent_encoding(value, label):
+    index = 0
+    while index < len(value):
+        if value[index] == '%':
+            if (
+                index + 2 >= len(value)
+                or value[index + 1] not in _HEX_DIGITS
+                or value[index + 2] not in _HEX_DIGITS
+            ):
+                _verification_error(
+                    'malformed_percent_encoding',
+                    f'{label} contains an invalid percent-encoding.',
+                )
+            index += 3
+        else:
+            index += 1
+
+
+def _decode_query_component(value, label):
+    _validate_percent_encoding(value, label)
+    return unquote_to_bytes(value)
+
+
+def _parse_query_string(query):
+    pairs = []
+    controls = {}
+    control_counts = {}
+    if not query:
+        return pairs, controls
+    for segment in query.split('&'):
+        if not segment:
+            _verification_error(
+                'malformed_query',
+                'The query string contains an empty component.',
+            )
+        raw_name, _, raw_value = segment.partition('=')
+        name_bytes = _decode_query_component(
+            raw_name, 'A query parameter name'
+        )
+        value_bytes = _decode_query_component(
+            raw_value, 'A query parameter value'
+        )
+        try:
+            decoded_name = name_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            decoded_name = None
+        control_name = None
+        if decoded_name is not None:
+            lower_name = decoded_name.lower()
+            canonical_name = _CONTROL_QUERY_PARAMETERS.get(lower_name)
+            if canonical_name is not None:
+                control_name = canonical_name
+                control_counts[lower_name] = (
+                    control_counts.get(lower_name, 0) + 1
+                )
+        pairs.append(
+            (
+                name_bytes,
+                value_bytes,
+                control_name,
+                raw_name,
+            )
+        )
+    for lower_name, count in control_counts.items():
+        if count > 1:
+            _verification_error(
+                'duplicate_control_parameter',
+                'Duplicate authentication query parameter: '
+                f'{_CONTROL_QUERY_PARAMETERS[lower_name]}.',
+            )
+    for name_bytes, value_bytes, control_name, raw_name in pairs:
+        if control_name is None:
+            continue
+        lower_name = control_name.lower()
+        if raw_name != control_name:
+            _verification_error(
+                'invalid_control_parameter',
+                'Authentication query parameters must use their '
+                'exact names without case changes or escaping.',
+            )
+        try:
+            control_value = value_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            _verification_error(
+                'invalid_control_parameter',
+                f'{control_name} must be valid UTF-8.',
+            )
+        if '\x00' in control_value:
+            _verification_error(
+                'invalid_control_parameter',
+                f'{control_name} contains an invalid character.',
+            )
+        controls[lower_name] = control_value
+    return pairs, controls
+
+
+def _canonical_query_string(pairs):
+    encoded_pairs = []
+    for name_bytes, value_bytes, control_name, _ in pairs:
+        if control_name == 'X-Amz-Signature':
+            continue
+        encoded_pairs.append(
+            (
+                quote_from_bytes(name_bytes, safe='-_.~'),
+                quote_from_bytes(value_bytes, safe='-_.~'),
+            )
+        )
+    encoded_pairs.sort()
+    return '&'.join(f'{name}={value}' for name, value in encoded_pairs)
+
+
+def _require_control(controls, name):
+    key = name.lower()
+    if key not in controls:
+        _verification_error(
+            'missing_control_parameter',
+            f'Missing authentication query parameter: {name}.',
+        )
+    return controls[key]
+
+
+def _normalize_headers(headers):
+    grouped = {}
+    if headers is None:
+        return grouped
+    if hasattr(headers, 'items'):
+        items = headers.items()
+    else:
+        try:
+            items = headers
+        except TypeError:
+            _verification_error(
+                'invalid_headers',
+                'Headers must be a mapping or an iterable of pairs.',
+            )
+    try:
+        for name, value in items:
+            if isinstance(name, bytes):
+                name = name.decode('latin-1')
+            if not isinstance(name, str) or not name:
+                _verification_error(
+                    'invalid_headers', 'A header name is invalid.'
+                )
+            if '\r' in name or '\n' in name:
+                _verification_error(
+                    'invalid_headers', 'A header name is invalid.'
+                )
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for header_value in values:
+                if isinstance(header_value, bytes):
+                    header_value = header_value.decode('latin-1')
+                elif not isinstance(header_value, str):
+                    header_value = str(header_value)
+                if '\r' in header_value or '\n' in header_value:
+                    _verification_error(
+                        'invalid_headers',
+                        'A header value contains a line break.',
+                    )
+                grouped.setdefault(name.lower(), []).append(header_value)
+    except (TypeError, ValueError):
+        _verification_error(
+            'invalid_headers',
+            'Headers must be a mapping or an iterable of pairs.',
+        )
+    return grouped
+
+
+def _trim_header_value(value):
+    return ' '.join(value.split())
+
+
+def _parse_signed_headers(value, headers):
+    if not value:
+        _verification_error(
+            'invalid_signed_headers',
+            'X-Amz-SignedHeaders must not be empty.',
+        )
+    signed_headers = value.split(';')
+    if any(not name for name in signed_headers):
+        _verification_error(
+            'invalid_signed_headers',
+            'X-Amz-SignedHeaders contains an empty header name.',
+        )
+    for name in signed_headers:
+        if name != name.lower() or any(
+            character.isspace() for character in name
+        ):
+            _verification_error(
+                'invalid_signed_headers',
+                'Signed header names must be lowercase and unescaped.',
+            )
+    if len(signed_headers) != len(set(signed_headers)):
+        _verification_error(
+            'duplicate_signed_header',
+            'X-Amz-SignedHeaders contains a duplicate header name.',
+        )
+    if signed_headers != sorted(signed_headers):
+        _verification_error(
+            'invalid_signed_headers',
+            'Signed header names must be sorted.',
+        )
+    if 'host' not in signed_headers:
+        _verification_error(
+            'missing_host_header',
+            'The Host header must be signed.',
+        )
+    missing = [name for name in signed_headers if name not in headers]
+    if missing:
+        _verification_error(
+            'signed_header_not_received',
+            'A header listed in X-Amz-SignedHeaders was not received: '
+            f'{missing[0]}.',
+        )
+    return signed_headers
+
+
+def _canonical_headers(signed_headers, headers):
+    lines = []
+    for name in signed_headers:
+        value = ','.join(
+            _trim_header_value(item) for item in headers[name]
+        )
+        lines.append(f'{name}:{value}')
+    return '\n'.join(lines)
+
+
+def _format_authority(hostname, port, scheme):
+    if not hostname:
+        return None
+    host = hostname.lower()
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    default_ports = {'http': 80, 'https': 443}
+    if port is not None and port != default_ports.get((scheme or '').lower()):
+        host = f'{host}:{port}'
+    return host
+
+
+def _parse_endpoint(endpoint):
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        _verification_error(
+            'invalid_endpoint', 'An expected endpoint is required.'
+        )
+    value = endpoint.strip()
+    try:
+        if '://' in value:
+            parts = urlsplit(value)
+        else:
+            if value.startswith('//'):
+                value = value[2:]
+            parts = urlsplit(f'//{value}')
+    except ValueError:
+        _verification_error(
+            'invalid_endpoint', 'The expected endpoint is not a valid URL.'
+        )
+    if parts.username is not None or parts.password is not None:
+        _verification_error(
+            'invalid_endpoint',
+            'The expected endpoint must not contain user information.',
+        )
+    scheme = parts.scheme.lower() or None
+    if scheme is not None and scheme not in ('http', 'https'):
+        _verification_error(
+            'invalid_endpoint',
+            'The expected endpoint must use HTTP or HTTPS.',
+        )
+    try:
+        authority = _format_authority(parts.hostname, parts.port, scheme)
+    except ValueError:
+        _verification_error(
+            'invalid_endpoint', 'The expected endpoint has an invalid port.'
+        )
+    if authority is None:
+        _verification_error(
+            'invalid_endpoint', 'The expected endpoint has no host.'
+        )
+    return scheme, authority
+
+
+def _parse_request_url(url):
+    if not isinstance(url, str) or not url:
+        _verification_error('invalid_url', 'A URL is required.')
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        _verification_error('invalid_url', 'The URL is not valid.')
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https'):
+        _verification_error(
+            'invalid_url', 'The URL must use HTTP or HTTPS.'
+        )
+    if parts.username is not None or parts.password is not None:
+        _verification_error(
+            'invalid_url', 'The URL must not contain user information.'
+        )
+    if parts.fragment:
+        _verification_error(
+            'invalid_url', 'The URL must not contain a fragment.'
+        )
+    try:
+        authority = _format_authority(parts.hostname, parts.port, scheme)
+    except ValueError:
+        _verification_error('invalid_url', 'The URL has an invalid port.')
+    if authority is None:
+        _verification_error('invalid_url', 'The URL has no host.')
+    path = parts.path
+    if '\r' in path or '\n' in path or '\x00' in path:
+        _verification_error(
+            'invalid_url', 'The URL path contains an invalid character.'
+        )
+    _validate_percent_encoding(path, 'The URL path')
+    return parts, scheme, authority, path
+
+
+def _authority_from_host_header(value, scheme):
+    if ',' in value:
+        _verification_error(
+            'host_mismatch', 'The Host header must contain one host.'
+        )
+    try:
+        parts = urlsplit(f'//{value.strip()}')
+        authority = _format_authority(parts.hostname, parts.port, scheme)
+    except ValueError:
+        _verification_error(
+            'host_mismatch', 'The Host header is not valid.'
+        )
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.path not in ('', '/')
+        or parts.query
+        or parts.fragment
+        or authority is None
+    ):
+        _verification_error(
+            'host_mismatch', 'The Host header is not valid.'
+        )
+    return authority
+
+
+def _coerce_now(now):
+    if now is None:
+        return _Datetime.now(_UTC)
+    if isinstance(now, (int, float)):
+        return _Datetime.fromtimestamp(now, _UTC)
+    if isinstance(now, _Datetime):
+        if now.tzinfo is None:
+            return now.replace(tzinfo=_UTC)
+        return now.astimezone(_UTC)
+    _verification_error(
+        'invalid_current_time',
+        'The current time must be a datetime or a POSIX timestamp.',
+    )
+
+
+def _parse_amz_date(value):
+    if (
+        len(value) != 16
+        or value[8] != 'T'
+        or value[-1] != 'Z'
+        or not value[:8].isdigit()
+        or not value[9:15].isdigit()
+    ):
+        _verification_error(
+            'invalid_date',
+            'X-Amz-Date must use the YYYYMMDDTHHMMSSZ format.',
+        )
+    try:
+        return _Datetime.strptime(value, SIGV4_TIMESTAMP).replace(
+            tzinfo=_UTC
+        )
+    except ValueError:
+        _verification_error(
+            'invalid_date', 'X-Amz-Date is not a valid timestamp.'
+        )
+
+
+def _parse_expires(value):
+    if not value.isdigit():
+        _verification_error(
+            'invalid_expires',
+            'X-Amz-Expires must be a positive integer.',
+        )
+    if len(value) > 10:
+        _verification_error(
+            'expires_too_long',
+            'X-Amz-Expires exceeds the S3 maximum of seven days.',
+        )
+    try:
+        expires = int(value)
+    except ValueError:
+        _verification_error(
+            'invalid_expires',
+            'X-Amz-Expires must be a positive integer.',
+        )
+    if expires <= 0:
+        _verification_error(
+            'invalid_expires',
+            'X-Amz-Expires must be a positive integer.',
+        )
+    if expires > S3_PRESIGN_MAX_EXPIRES:
+        _verification_error(
+            'expires_too_long',
+            'X-Amz-Expires exceeds the S3 maximum of seven days.',
+        )
+    return expires
+
+
+def _parse_credential(value, expected_region, expected_service):
+    parts = value.split('/')
+    if len(parts) != 5 or parts[4] != 'aws4_request':
+        _verification_error(
+            'invalid_credential',
+            'X-Amz-Credential does not contain a valid SigV4 scope.',
+        )
+    access_key, scope_date, region, service, _ = parts
+    if not access_key or len(scope_date) != 8 or not scope_date.isdigit():
+        _verification_error(
+            'invalid_credential',
+            'X-Amz-Credential does not contain a valid access key and date.',
+        )
+    if region != expected_region:
+        _verification_error(
+            'credential_region_mismatch',
+            'The credential scope region does not match the expected region.',
+        )
+    if service != expected_service:
+        _verification_error(
+            'credential_service_mismatch',
+            'The credential scope service does not match the expected '
+            'service.',
+        )
+    return access_key, scope_date, region, service
+
+
+def _to_text(value):
+    if isinstance(value, bytes):
+        try:
+            return value.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _mapping_value(mapping, names):
+    for name in names:
+        if name in mapping and mapping[name] is not None:
+            return mapping[name]
+    return None
+
+
+def _extract_credentials(result):
+    access_key = None
+    secret_key = None
+    token = None
+    if isinstance(result, Mapping):
+        access_key = _mapping_value(
+            result, ('access_key', 'accessKeyId', 'AccessKeyId')
+        )
+        secret_key = _mapping_value(
+            result,
+            ('secret_key', 'secretKey', 'SecretAccessKey'),
+        )
+        token = _mapping_value(
+            result,
+            (
+                'token',
+                'session_token',
+                'SessionToken',
+                'aws_session_token',
+            ),
+        )
+    elif isinstance(result, (tuple, list)):
+        if len(result) == 2:
+            secret_key, token = result
+        elif len(result) == 3:
+            access_key, secret_key, token = result
+    else:
+        access_key = getattr(result, 'access_key', None)
+        secret_key = getattr(result, 'secret_key', None)
+        token = getattr(result, 'token', None)
+    access_key = _to_text(access_key) if access_key is not None else None
+    secret_key = _to_text(secret_key) if secret_key is not None else None
+    token = _to_text(token) if token is not None else None
+    if not secret_key:
+        _verification_error(
+            'invalid_credentials',
+            'The credential lookup did not return a secret key.',
+        )
+    if not token:
+        token = None
+    return access_key, secret_key, token
+
+
+def _lookup_credentials(credentials_provider, access_key):
+    if credentials_provider is None:
+        _verification_error(
+            'missing_credentials_provider',
+            'A credential lookup callback is required.',
+        )
+    try:
+        result = credentials_provider(access_key)
+    except _PresignedUrlError:
+        raise
+    except Exception:
+        _verification_error(
+            'credential_lookup_failed', 'Credential lookup failed.'
+        )
+    if result is None:
+        _verification_error(
+            'unknown_access_key',
+            'No credentials are available for the supplied access key.',
+        )
+    return _extract_credentials(result)
+
+
+def _sign(key, message):
+    return hmac.new(key, message.encode('utf-8'), sha256).digest()
+
+
+def _calculate_signature(secret_key, scope, timestamp, canonical_request):
+    string_to_sign = '\n'.join(
+        [
+            'AWS4-HMAC-SHA256',
+            timestamp,
+            scope,
+            sha256(canonical_request.encode('utf-8')).hexdigest(),
+        ]
+    )
+    date, region, service, terminator = scope.split('/')
+    key = _sign((f'AWS4{secret_key}').encode('utf-8'), date)
+    key = _sign(key, region)
+    key = _sign(key, service)
+    key = _sign(key, terminator)
+    return hmac.new(
+        key, string_to_sign.encode('utf-8'), sha256
+    ).hexdigest()
+
+
+def _resolve_alias(kwargs, value, *names):
+    for name in names:
+        if name in kwargs:
+            value = kwargs.pop(name)
+    return value
+
+
+def verify_s3_presigned_url(
+    url=None,
+    method=None,
+    headers=None,
+    endpoint=None,
+    region=None,
+    service='s3',
+    now=None,
+    credentials_provider=None,
+    **kwargs,
+):
+    """Verify an S3 AWS4-HMAC-SHA256 presigned query request offline.
+
+    This verifies the request signature, credential scope, signed headers,
+    Host, and validity window.  It does not verify the request body: S3
+    presigned query signatures cover the body with ``UNSIGNED-PAYLOAD``, so
+    a successful result says nothing about body integrity.
+
+    :param url: The original URL exactly as received.
+    :param method: The HTTP method as received.
+    :param headers: Multivalue request headers as a mapping or pair iterable.
+    :param endpoint: The fixed expected endpoint (origin or host).
+    :param region: The fixed expected region.
+    :param service: The fixed expected service.  Defaults to ``s3``.
+    :param now: Injected current time as a datetime or POSIX timestamp.
+    :param credentials_provider: Callable accepting an access key and
+        returning credentials, or ``None`` for an unknown key.  Credentials
+        may be a ``Credentials`` object, a mapping, or a tuple.
+    :param max_clock_skew: Allowed future skew for X-Amz-Date, in seconds.
+    :returns: :class:`PresignedUrlVerificationResult`
+    """
+    url = _resolve_alias(kwargs, url, 'original_url')
+    method = _resolve_alias(kwargs, method, 'http_method')
+    headers = _resolve_alias(kwargs, headers, 'request_headers')
+    endpoint = _resolve_alias(
+        kwargs, endpoint, 'expected_endpoint', 'fixed_endpoint'
+    )
+    region = _resolve_alias(
+        kwargs, region, 'expected_region', 'fixed_region'
+    )
+    service = _resolve_alias(
+        kwargs, service, 'expected_service', 'fixed_service'
+    )
+    now = _resolve_alias(kwargs, now, 'current_time', 'verification_time')
+    credentials_provider = _resolve_alias(
+        kwargs,
+        credentials_provider,
+        'credential_provider',
+        'credential_callback',
+        'credentials_callback',
+        'credential_lookup',
+        'credentials_lookup',
+        'creds_lookup',
+        'lookup_credentials',
+        'get_credentials',
+        'creds_provider',
+    )
+    max_clock_skew = _resolve_alias(
+        kwargs,
+        S3_PRESIGN_DEFAULT_CLOCK_SKEW,
+        'max_clock_skew',
+        'max_clock_skew_seconds',
+        'allowed_clock_skew',
+        'allowed_skew',
+        'clock_skew',
+        'clock_skew_seconds',
+    )
+    if kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(
+            f"verify_s3_presigned_url() got an unexpected keyword "
+            f"argument {unexpected!r}"
+        )
+    if method is None:
+        method = 'GET'
+    if not isinstance(method, str) or not method:
+        return PresignedUrlVerificationResult(
+            False, 'invalid_method', 'The HTTP method is required.'
+        )
+    method = method.upper()
+    if any(character.isspace() for character in method):
+        return PresignedUrlVerificationResult(
+            False, 'invalid_method', 'The HTTP method is not valid.'
+        )
+    if not isinstance(max_clock_skew, (int, float)) or max_clock_skew < 0:
+        return PresignedUrlVerificationResult(
+            False,
+            'invalid_clock_skew',
+            'The allowed clock skew must be a non-negative number.',
+        )
+    if endpoint is None or region is None or service is None:
+        return PresignedUrlVerificationResult(
+            False,
+            'invalid_expectation',
+            'The expected endpoint, region, and service are required.',
+        )
+    if service != 's3':
+        return PresignedUrlVerificationResult(
+            False,
+            'unsupported_service',
+            'Only S3 presigned query signatures are supported.',
+        )
+    try:
+        request_parts, scheme, request_authority, path = _parse_request_url(
+            url
+        )
+        expected_scheme, expected_authority = _parse_endpoint(endpoint)
+        if expected_scheme is not None and scheme != expected_scheme:
+            _verification_error(
+                'endpoint_mismatch',
+                'The URL scheme does not match the expected endpoint.',
+            )
+        if request_authority != expected_authority:
+            _verification_error(
+                'endpoint_mismatch',
+                'The URL host does not match the expected endpoint.',
+            )
+        normalized_headers = _normalize_headers(headers)
+        if 'authorization' in normalized_headers:
+            _verification_error(
+                'authorization_header_not_allowed',
+                'Authorization headers are not accepted by this '
+                'query-signature verifier.',
+            )
+        pairs, controls = _parse_query_string(request_parts.query)
+        algorithm = _require_control(controls, 'X-Amz-Algorithm')
+        if algorithm != 'AWS4-HMAC-SHA256':
+            _verification_error(
+                'unsupported_algorithm',
+                'Only AWS4-HMAC-SHA256 query signatures are supported.',
+            )
+        credential = _require_control(controls, 'X-Amz-Credential')
+        timestamp = _require_control(controls, 'X-Amz-Date')
+        expires_value = _require_control(controls, 'X-Amz-Expires')
+        signed_headers_value = _require_control(
+            controls, 'X-Amz-SignedHeaders'
+        )
+        provided_signature = _require_control(
+            controls, 'X-Amz-Signature'
+        )
+        access_key, scope_date, _, _ = _parse_credential(
+            credential, region, service
+        )
+        request_time = _parse_amz_date(timestamp)
+        if scope_date != timestamp[:8]:
+            _verification_error(
+                'credential_date_mismatch',
+                'The credential scope date does not match X-Amz-Date.',
+            )
+        expires = _parse_expires(expires_value)
+        current_time = _coerce_now(now)
+        if request_time > current_time + _Timedelta(
+            seconds=max_clock_skew
+        ):
+            _verification_error(
+                'clock_skew',
+                'X-Amz-Date is too far in the future for the allowed '
+                'clock skew.',
+            )
+        if current_time >= request_time + _Timedelta(seconds=expires):
+            _verification_error(
+                'expired', 'The presigned URL has expired.'
+            )
+        lookup_access_key, secret_key, token = _lookup_credentials(
+            credentials_provider, access_key
+        )
+        if lookup_access_key is not None and lookup_access_key != access_key:
+            _verification_error(
+                'credential_mismatch',
+                'The credential lookup returned a different access key.',
+            )
+        supplied_token = controls.get('x-amz-security-token')
+        if token is not None:
+            if supplied_token is None:
+                _verification_error(
+                    'missing_security_token',
+                    'The credentials require X-Amz-Security-Token.',
+                )
+            if not hmac.compare_digest(
+                token.encode('utf-8'), supplied_token.encode('utf-8')
+            ):
+                _verification_error(
+                    'security_token_mismatch',
+                    'X-Amz-Security-Token does not match the credentials.',
+                )
+        elif supplied_token is not None:
+            _verification_error(
+                'unexpected_security_token',
+                'X-Amz-Security-Token was supplied for credentials without '
+                'a session token.',
+            )
+        signed_headers = _parse_signed_headers(
+            signed_headers_value, normalized_headers
+        )
+        host_values = normalized_headers.get('host', [])
+        if len(host_values) != 1:
+            _verification_error(
+                'host_mismatch',
+                'Exactly one Host header must be received.',
+            )
+        host_authority = _authority_from_host_header(
+            host_values[0], scheme
+        )
+        if host_authority != expected_authority:
+            _verification_error(
+                'host_mismatch',
+                'The Host header does not match the expected endpoint.',
+            )
+        payload_headers = normalized_headers.get(
+            'x-amz-content-sha256', []
+        )
+        if payload_headers and any(
+            value != UNSIGNED_PAYLOAD for value in payload_headers
+        ):
+            _verification_error(
+                'unsupported_payload_mode',
+                'Only S3 presigned UNSIGNED-PAYLOAD requests are '
+                'supported.',
+            )
+        if not provided_signature or any(
+            character not in _HEX_DIGITS
+            for character in provided_signature
+        ) or len(provided_signature) != 64:
+            _verification_error(
+                'malformed_signature',
+                'X-Amz-Signature is not a valid SigV4 signature.',
+            )
+        canonical_query = _canonical_query_string(pairs)
+        canonical_headers = _canonical_headers(
+            signed_headers, normalized_headers
+        )
+        canonical_request = '\n'.join(
+            [
+                method,
+                path,
+                canonical_query,
+                canonical_headers + '\n',
+                ';'.join(signed_headers),
+                UNSIGNED_PAYLOAD,
+            ]
+        )
+        scope = '/'.join(
+            [scope_date, region, service, 'aws4_request']
+        )
+        expected_signature = _calculate_signature(
+            secret_key, scope, timestamp, canonical_request
+        )
+        if not hmac.compare_digest(
+            expected_signature.encode('ascii'),
+            provided_signature.encode('ascii'),
+        ):
+            _verification_error(
+                'signature_mismatch',
+                'The request signature does not match.',
+            )
+    except _PresignedUrlError as error:
+        return PresignedUrlVerificationResult(
+            False, error.reason, error.message
+        )
+    return PresignedUrlVerificationResult(
+        True,
+        'ok',
+        'The presigned URL signature is valid. The request body is not '
+        'covered because S3 presigned query signatures use '
+        'UNSIGNED-PAYLOAD.',
+    )
+
+
+def verify_presigned_url(*args, **kwargs):
+    """Alias for :func:`verify_s3_presigned_url`."""
+    return verify_s3_presigned_url(*args, **kwargs)
+
+
+def verify_s3_presigned_request(*args, **kwargs):
+    """Alias for :func:`verify_s3_presigned_url`."""
+    return verify_s3_presigned_url(*args, **kwargs)
+
+
+validate_s3_presigned_url = verify_s3_presigned_url
+validate_presigned_url = verify_s3_presigned_url
+check_s3_presigned_url = verify_s3_presigned_url
+verify_sigv4_presigned_url = verify_s3_presigned_url
+verify_s3_sigv4_query_url = verify_s3_presigned_url
+verify_presigned_request = verify_s3_presigned_url
+validate_presigned_request = verify_s3_presigned_url
+
+
+class S3PresignedUrlVerifier:
+    """A reusable wrapper around :func:`verify_s3_presigned_url`."""
+
+    def __init__(
+        self,
+        endpoint,
+        region,
+        service='s3',
+        credentials_provider=None,
+        now=None,
+        max_clock_skew=S3_PRESIGN_DEFAULT_CLOCK_SKEW,
+        **kwargs,
+    ):
+        endpoint = _resolve_alias(
+            kwargs, endpoint, 'expected_endpoint', 'fixed_endpoint'
+        )
+        region = _resolve_alias(
+            kwargs, region, 'expected_region', 'fixed_region'
+        )
+        service = _resolve_alias(
+            kwargs, service, 'expected_service', 'fixed_service'
+        )
+        credentials_provider = _resolve_alias(
+            kwargs,
+            credentials_provider,
+            'credential_provider',
+            'credential_callback',
+            'credentials_callback',
+            'credential_lookup',
+            'credentials_lookup',
+            'creds_lookup',
+            'lookup_credentials',
+            'get_credentials',
+            'creds_provider',
+        )
+        max_clock_skew = _resolve_alias(
+            kwargs,
+            max_clock_skew,
+            'max_clock_skew_seconds',
+            'allowed_clock_skew',
+            'allowed_skew',
+            'clock_skew',
+            'clock_skew_seconds',
+        )
+        if kwargs:
+            unexpected = next(iter(kwargs))
+            raise TypeError(
+                f"S3PresignedUrlVerifier() got an unexpected keyword "
+                f"argument {unexpected!r}"
+            )
+        self._endpoint = endpoint
+        self._region = region
+        self._service = service
+        self._credentials_provider = credentials_provider
+        self._now = now
+        self._max_clock_skew = max_clock_skew
+
+    def verify(self, url, method='GET', headers=None, now=None):
+        return verify_s3_presigned_url(
+            url=url,
+            method=method,
+            headers=headers,
+            endpoint=self._endpoint,
+            region=self._region,
+            service=self._service,
+            now=self._now if now is None else now,
+            credentials_provider=self._credentials_provider,
+            max_clock_skew=self._max_clock_skew,
+        )
+
+    def validate(self, url, method='GET', headers=None, now=None):
+        return self.verify(url, method, headers, now)
+
+    def is_valid(self, url, method='GET', headers=None, now=None):
+        return self.verify(url, method, headers, now).allowed
+
+
+PresignedUrlVerifier = S3PresignedUrlVerifier
+S3SigV4QueryVerifier = S3PresignedUrlVerifier
+S3PresignedURLVerifier = S3PresignedUrlVerifier
+S3PresignVerifier = S3PresignedUrlVerifier
+SigV4PresignedUrlVerifier = S3PresignedUrlVerifier
 
 
 class S3SigV4PostAuth(SigV4Auth):

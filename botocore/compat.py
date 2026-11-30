@@ -39,8 +39,10 @@ class HTTPHeaders(HTTPMessage):
 
 from urllib.parse import (
     quote,
+    quote_from_bytes,
     urlencode,
     unquote,
+    unquote_to_bytes,
     unquote_plus,
     urlparse,
     urlsplit,
